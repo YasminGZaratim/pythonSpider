@@ -1,87 +1,80 @@
 import scrapy
-import re
 
 
 class DifalSpider(scrapy.Spider):
     name = "difal"
-    start_urls = ["https://dfe-portal.svrs.rs.gov.br/Difal/aliquotas"]
+    start_urls = ["https://dfe-portal.svrs.rs.gov.br/Difal/Aliquotas"]
 
     def parse(self, response):
-        tabela_principal = response.css("table")[0]
+        # DEBUG: Verificar se a estrutura da página é a esperada antes de tentar extrair os dados
+        print("=== DEBUG ===")
+        print(f"URL final: {response.url}")
+        print(f"Status: {response.status}")
+        print(f"tabelaExpansiva: {bool(response.css('table#tabelaExpansiva'))}")
+        print(f"tr CodUf: {len(response.css('tr[data-target^=\"#CodUf-\"]'))}")
+        print(f"HTML recebido (primeiros 500): {response.text[:500]}")
+        print("=============")
+        # Nível 1: cada linha de UF tem data-target começando com #CodUf-
+        for tr_uf in response.css("tr[data-target^='#CodUf-']"):
 
-        estado_atual = None
-        tipo_atual   = None
+            # Nome do estado: último <td> da própria linha de UF
+            estado = tr_uf.css("td:last-child::text").get(default="").strip()
 
-        for row in tabela_principal.css("tr"):
-            celulas = row.css("td")
+            # Próxima <tr> contém o div colapsável com a inner table de mercadorias
+            tr_conteudo_uf = tr_uf.xpath("following-sibling::tr[1]")
 
-            if not celulas:
-                continue
+            # Nível 2: cada linha de mercadoria dentro da inner table
+            for tr_merc in tr_conteudo_uf.css("tr.accordion-toggle"):
 
-            # ── Detecta ESTADO ───────────────────────────────────────────────
-            if len(celulas) == 2:
-                texto = " ".join(celulas[1].css("::text").getall()).strip()
-                if texto and len(texto) < 40 and not any(
-                    kw in texto for kw in ["NCM", "Alíquota", "Fundo", "Data", "%"]
-                ):
-                    estado_atual = texto
-                    tipo_atual   = None
-                    continue
+                # Nome da mercadoria: último <td> da linha
+                categoria = " ".join(
+                    tr_merc.css("td:last-child *::text").getall()
+                ).strip()
 
-            # ── Detecta TIPO (Mercadoria / Serviço) ──────────────────────────
-            if len(celulas) == 3:
-                texto = " ".join(celulas[1].css("::text").getall()).strip()
-                if texto and len(texto) < 50:
-                    tipo_atual = texto
-                    continue
+                # Próxima <tr> contém o div colapsável com a tabela de detalhes
+                tr_conteudo_merc = tr_merc.xpath("following-sibling::tr[1]")
 
-            # ── Extrai CATEGORIAS das subtabelas ─────────────────────────────
-            for subtabela in row.css("table"):
-                yield from self._extrair_categoria(subtabela, estado_atual, tipo_atual)
+                # Nível 3: tabela de detalhes (NCM, alíquota, fundo, observação, data)
+                ncm           = ""
+                aliquota      = ""
+                fundo_pobreza = ""
+                observacao    = ""
+                data          = ""
 
-    def _extrair_categoria(self, tabela, estado, tipo):
-        categoria     = None
-        ncm           = None
-        aliquota      = None
-        fundo_pobreza = None
-        observacao    = None
-        data          = None
+                for tr_detalhe in tr_conteudo_merc.css("div.collapse table tr"):
 
-        for row in tabela.css("tr"):
-            celulas = row.css("td")
-            textos  = [" ".join(c.css("::text").getall()).strip() for c in celulas]
-            textos  = [t for t in textos if t]
+                    tds = tr_detalhe.css("td")
 
-            if not textos:
-                continue
+                    if len(tds) < 2:
+                        continue
 
-            if categoria is None and len(textos) == 1:
-                categoria = textos[0]
-                continue
+                    label = tds[0].css("::text").get(default="").strip()
 
-            if len(textos) >= 2:
-                chave = textos[0]
-                valor = textos[1]
+                    valor = " ".join(
+                        tds[-1].css("*::text").getall()
+                    ).strip()
 
-                if re.search(r"NCM", chave, re.I):
-                    ncm = valor or None
-                elif re.search(r"Alíquota interna", chave, re.I):
-                    aliquota = valor or None
-                elif re.search(r"Fundo de Combate", chave, re.I):
-                    fundo_pobreza = valor or None
-                elif re.search(r"Observa", chave, re.I):
-                    observacao = valor or None
-                elif re.search(r"Data", chave, re.I):
-                    data = valor or None
+                    if "NCM" in label:
+                        ncm = valor
+                    elif "Alíquota interna" in label:
+                        aliquota = valor
+                    elif "Fundo de Combate" in label:
+                        fundo_pobreza = valor
+                    elif "Observação" in label:
+                        # Observação pode ter múltiplos nós de texto (links, spans)
+                        observacao = " ".join(
+                            tds[-1].css("::text").getall()
+                        ).strip()
+                    elif "Data" in label:
+                        data = valor
 
-        if estado and categoria and aliquota:
-            yield {
-                "estado":        estado,
-                "tipo":          tipo,
-                "categoria":     categoria,
-                "ncm":           ncm,
-                "aliquota":      aliquota,
-                "fundo_pobreza": fundo_pobreza,
-                "observacao":    observacao,
-                "data":          data,
-            }
+                if estado and categoria and aliquota:
+                    yield {
+                        "estado":        estado,
+                        "categoria":     categoria,
+                        "ncm":           ncm or None,
+                        "aliquota":      aliquota,
+                        "fundo_pobreza": fundo_pobreza or None,
+                        "observacao":    observacao or None,
+                        "data":          data or None,
+                    }
